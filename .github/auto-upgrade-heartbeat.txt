@@ -1,1 +1,1 @@
-last auto-upgrade run: 2026-11-30
+last auto-upgrade run: 2026-12-07
