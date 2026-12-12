@@ -9,6 +9,22 @@
 
 const HIST_CAP = 96;
 const EVENTS_CAP = 100;
+const DAILY_CAP = 90; // 日聚合保留 90 天（v1.2.0，与 store.js 同步）
+// 日聚合日期按北京时间切（与 store.js dayKey 同步）
+function dayKey(t) { return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10); }
+// 日聚合桶 {d,n,up,ms}（与 store.js mergeDaily 同步）：同键同轮落盘，KV 写零增加
+function mergeDaily(dailyArr, rec) {
+const d = dayKey(rec.t);
+const arr = Array.isArray(dailyArr) ? dailyArr.slice() : [];
+const i = arr.findIndex(x => x.d === d);
+const bucket = i >= 0 ? Object.assign({}, arr[i]) : { d, n: 0, up: 0, ms: 0 };
+bucket.n += 1;
+if (rec.up) bucket.up += 1;
+bucket.ms += rec.ms || 0;
+if (i >= 0) arr[i] = bucket; else arr.unshift(bucket);
+arr.sort((a, b) => (a.d < b.d ? 1 : -1));
+return arr.slice(0, DAILY_CAP);
+}
 
 async function kvGetJSON(env, key, fallback) {
 try {
@@ -31,13 +47,16 @@ await env.DASH_KV.put(key, JSON.stringify(value));
 // === 历史合并存储（与 functions/_lib/store.js 的 loadHistBatch 同步）===
 // 全部站点历史合并存一个 histall 键，一轮全量探活只在收尾写 1 次（旧版式
 // 每站一个 hist:<id>、一轮写 N 次 ≈ 480 次/天，是写额度的主要消耗）。
-// 结构 { v: 1, sites: { <siteId>: [rec] } }，新在前、每站截断 HIST_CAP。
+// 结构 { v: 2, sites: { <siteId>: [rec] }, daily: { <siteId>: [日桶] },
+// kw: { <siteId>: 自动学到的标题关键词 } }，新在前、每站截断 HIST_CAP。
 // 合并键里没有的站点回退读旧 hist:<id> 键，存量历史无缝衔接。
 const HISTALL_KEY = 'histall';
 async function loadHistBatch(env) {
 const all = await kvGetJSONStrict(env, HISTALL_KEY, null);
 const batch = {
 sites: (all && typeof all === 'object' && all.sites) || {},
+daily: (all && typeof all === 'object' && all.daily) || {},
+kw: (all && typeof all === 'object' && all.kw) || {},
 legacy: {},
 dirty: false,
 touched: new Set(),
@@ -52,6 +71,12 @@ return batch.legacy[id];
 async push(id, rec) {
 const cur = await batch.get(id);
 batch.sites[id] = [rec].concat(cur).slice(0, HIST_CAP);
+batch.daily[id] = mergeDaily(batch.daily[id], rec);
+batch.touched.add(id);
+batch.dirty = true;
+},
+setKw(id, kw) { // 自动学到的标题关键词（与 store.js 同步）
+if (kw) batch.kw[id] = kw; else delete batch.kw[id];
 batch.touched.add(id);
 batch.dirty = true;
 },
@@ -66,12 +91,14 @@ if (batch.dirty) {
 // 合并落盘（与 store.js 同步）：只覆盖本轮动过的站，并发轮次互不抹除；
 // 轮次中被删的站不复活（按 validIds 过滤）
 const latest = await kvGetJSONStrict(env, HISTALL_KEY, null);
-const merged = { v: 1, sites: Object.assign({}, (latest && latest.sites) || {}) };
+const merged = { v: 2, sites: Object.assign({}, (latest && latest.sites) || {}), daily: Object.assign({}, (latest && latest.daily) || {}), kw: Object.assign({}, (latest && latest.kw) || {}) };
 for (const id of batch.touched) {
 if (validIds && !validIds.has(id)) continue;
-merged.sites[id] = batch.sites[id];
+if (batch.sites[id]) merged.sites[id] = batch.sites[id];
+if (batch.daily[id]) merged.daily[id] = batch.daily[id];
+if (batch.kw[id]) merged.kw[id] = batch.kw[id]; else delete merged.kw[id];
 }
-for (const id of batch.removed) delete merged.sites[id];
+for (const id of batch.removed) { delete merged.sites[id]; delete merged.daily[id]; delete merged.kw[id]; }
 await kvPutJSON(env, HISTALL_KEY, merged);
 batch.dirty = false;
 }
@@ -95,6 +122,7 @@ const back = await kvGetJSON(env, 'events', []);
 if (pending.every(e => back.some(x => sameEv(x, e)))) break;
 }
 batch.pendingEvents = [];
+await notifyWebhook(env, pending); // 落盘后通知（与 store.js 同步）
 }
 if (batch.pendingStates.size) {
 // 状态与历史/事件同生共死（与 store.js 同步）：历史与事件落盘后才写 state:<id>，
@@ -108,6 +136,29 @@ batch.pendingStates.clear();
 },
 };
 return batch;
+}
+
+// 掉线/恢复 Webhook 通知（v1.2.0，与 store.js notifyWebhook 同步）：
+// settings.webhook 填了才发，POST {source,events}；尽力而为不拖垮落盘；
+// 地址过 SSRF+DoH 校验。dnsBlocked 在下方定义，函数声明提升可直接用。
+async function notifyWebhook(env, events) {
+try {
+const settings = await kvGetJSON(env, 'settings', {});
+const webhook = settings && settings.webhook;
+if (!webhook || !events.length) return;
+const v = validateUrl(webhook);
+if (!v.ok) { console.error('webhook 地址不合规，已跳过通知'); return; }
+const host = new URL(v.url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+const ctl = new AbortController();
+const timer = setTimeout(() => ctl.abort(), 5000);
+try {
+if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && !host.includes(':')) {
+const dns = await dnsBlocked(host, ctl.signal);
+if (dns.uncertain || dns.blocked) { console.error('webhook 域名解析不安全，已跳过通知'); return; }
+}
+await fetch(v.url, { method: 'POST', signal: ctl.signal, redirect: 'manual', headers: { 'content-type': 'application/json', 'user-agent': 'ym-dash-probe/1.0 (+status check)' }, body: JSON.stringify({ source: 'ym-dash', events }) });
+} finally { clearTimeout(timer); }
+} catch (e) { console.error('webhook 通知失败（不影响探活落盘）', e); }
 }
 
 // === 与 functions/_lib/probe.js 同步 ===
@@ -251,11 +302,40 @@ return 3;
 //（与 probe.js 同步：自动 follow 的第二跳起没人校验，能 302 绕进内网）
 // 死活口径与 probe.js 同步（2026-11-19 拍板）：收到任何 HTTP 响应都算活着
 //（4xx 含 401/403/429 记 up、状态码照实记），只有连不上/超时与 5xx 记 down。
-async function probeUrl(url, timeoutMs = 10000) {
+// 关键词校验（v1.2.0，与 probe.js 同步）：keyword 非空=2xx 读正文（≤256KB）
+// 查关键词、查不到记 down；''=只学 <title> 带回；null=关闭校验不读正文。4xx 不查。
+const KEYWORD_BODY_CAP = 256 * 1024;
+function extractTitle(body) {
+const text = String(body || '');
+const m = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+  || text.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+  || text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+if (!m) {
+const j = text.match(/^\s*\{\s*"([A-Za-z0-9_]+)"/);
+return j ? '"' + j[1] + '"' : '';
+}
+return m[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+async function readBodyCapped(res) {
+if (!res.body || !res.body.getReader) return await res.text();
+const reader = res.body.getReader();
+const dec = new TextDecoder('utf-8', { fatal: false });
+let out = '', bytes = 0;
+for (;;) {
+const part = await reader.read();
+if (part.done) break;
+bytes += part.value.byteLength;
+out += dec.decode(part.value, { stream: true });
+if (bytes >= KEYWORD_BODY_CAP) { try { await reader.cancel(); } catch { /* 忽略 */ } break; }
+}
+out += dec.decode();
+return out;
+}
+async function probeUrl(url, timeoutMs = 10000, keyword = '') {
 const started = Date.now();
 const ctl = new AbortController();
 const timer = setTimeout(() => ctl.abort(), timeoutMs);
-const done = (up, status, err) => ({ up, status, ms: Date.now() - started, err: err || '' });
+const done = (up, status, err, title) => ({ up, status, ms: Date.now() - started, err: err || '', title: title || '' });
 try {
 let current = url;
 const visited = new Set();
@@ -277,7 +357,13 @@ signal: ctl.signal,
 headers: { 'user-agent': 'ym-dash-probe/1.0 (+status check)'},
 });
 const status = res.status || 0;
+const isRedirect = status >= 300 && status < 400 && res.headers.get('location');
+let body = null;
+if (!isRedirect && status >= 200 && status < 300 && keyword !== null) {
+try { body = await readBodyCapped(res); } catch { body = null; }
+} else {
 try { if (res.body && res.body.cancel) await res.body.cancel();} catch { /* 忽略 */}
+}
 if (status >= 300 && status < 400) {
 const loc = res.headers.get('location');
 if (!loc) return done(true, status);
@@ -286,7 +372,12 @@ try { current = new URL(loc, v.url).toString(); } catch { return done(false, sta
 continue;
 }
 if (status >= 500) return done(false, status, `HTTP ${status}`);
-return done(true, status);
+if (status >= 200 && status < 300 && keyword) {
+if (body == null) return done(false, status, `关键词校验失败：正文读取失败（HTTP ${status}）`);
+if (!body.toLowerCase().includes(String(keyword).toLowerCase())) return done(false, status, `关键词校验失败：正文未含「${keyword}」（HTTP ${status}，疑似假活/内容被换）`, extractTitle(body));
+return done(true, status, '', extractTitle(body));
+}
+return done(true, status, '', body ? extractTitle(body) : '');
 }
 return done(false, 0, '重定向次数过多');
 } catch (e) {
@@ -299,14 +390,23 @@ clearTimeout(timer);
 
 // === 与 functions/_lib/store.js 的 checkSite / runCheckAll 同步 ===
 async function checkSite(env, site, batch) {
-if (!validateUrl(site.url).ok) {
-// 存量站点地址若后来被判定不安全，记一条 down 而不是真去探
-var rec = { t: Date.now(), up: false, status: 0, ms: 0, err: '地址不安全，已跳过探活'};
-} else {
-var rec = await probeUrl(site.url).then(r => ({ t: Date.now(), up: r.up, status: r.status, ms: r.ms, err: r.err || ''}));
-}
 const own = !batch;
 if (own) batch = await loadHistBatch(env);
+// 关键词口径（v1.2.0，与 store.js 同步）：手动 keyword 优先（'-'=关闭），
+// 没填用自动学到的标题，都没有本轮学标题、下一轮起自动校验
+const manual = String(site.keyword || '').trim();
+const learned = batch.kw[site.id] || '';
+const effective = manual === '-' ? null : (manual || learned || '');
+let rec;
+if (!validateUrl(site.url).ok) {
+// 存量站点地址若后来被判定不安全，记一条 down 而不是真去探
+rec = { t: Date.now(), up: false, status: 0, ms: 0, err: '地址不安全，已跳过探活'};
+} else {
+const r = await probeUrl(site.url, 10000, effective);
+rec = { t: Date.now(), up: r.up, status: r.status, ms: r.ms, err: r.err || '' };
+if (!manual && !learned && r.up && r.title) batch.setKw(site.id, r.title);
+}
+rec.kw = manual === '-' ? 'off' : manual ? 'manual' : learned ? 'auto' : 'learn';
 await batch.push(site.id, rec);
 
 const prev = await kvGetJSONStrict(env, `state:${site.id}`, null);

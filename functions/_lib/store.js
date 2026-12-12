@@ -1,7 +1,9 @@
 // store.js — KV 数据层 + 全量探活落库 + 公开数据组装
 // KV 键一览（详见 MAINTENANCE.md）：
-//   sites          站点数组 [{id,name,url,note,createdAt}]
-//   histall        全部站点的最近 96 条检测（合并存储，见 loadHistBatch）
+//   sites          站点数组 [{id,name,url,note,keyword,createdAt}]
+//                  keyword=站长期望关键词（可空=自动学页面标题，'-'=关闭校验）
+//   histall        全部站点的最近 96 条检测 + 每站 90 天日聚合 + 自动学到的
+//                  标题关键词 {v:2,sites,daily,kw}（合并存储，见 loadHistBatch）
 //   hist:<siteId>  旧版式历史键，只读回退（存量衔接，不再写入）
 //   state:<siteId> 当前状态 {up, since}，用于算掉线时长与生成事件
 //   events         最近 100 条事件 [{t,siteId,name,type:'down'|'up',detail}]，新在前
@@ -9,10 +11,39 @@
 //   settings       {title}
 //   admin / session:<sha256(token)>  见 auth.js（登录失败计数已改内存，不占 KV）
 
-import { probeUrl, validateUrl, estimateProbeCost, SUBREQUEST_BUDGET } from './probe.js';
+import { probeUrl, validateUrl, dnsBlocked, estimateProbeCost, SUBREQUEST_BUDGET } from './probe.js';
 
 export const HIST_CAP = 96;
 export const EVENTS_CAP = 100;
+export const DAILY_CAP = 90; // 日聚合保留 90 天（v1.2.0）
+// 日聚合的日期按北京时间切（UTC+8 固定偏移，不依赖运行时时区库）
+export function dayKey(t) { return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10); }
+// 把一条检测记录并入某站的日聚合数组（新在前、截断 90 天）。
+// 桶 {d:'2026-12-12', n:总次数, up:正常次数, ms:延迟总和}——
+// 可用率=up/n、平均延迟=ms/n，都能从桶里算，不存逐条长历史。
+// 写入成本：与 histall 同一个键、同一轮同一次写，KV 写次数零增加。
+export function mergeDaily(dailyArr, rec) {
+  const d = dayKey(rec.t);
+  const arr = Array.isArray(dailyArr) ? dailyArr.slice() : [];
+  const i = arr.findIndex(x => x.d === d);
+  const bucket = i >= 0 ? { ...arr[i] } : { d, n: 0, up: 0, ms: 0 };
+  bucket.n += 1;
+  if (rec.up) bucket.up += 1;
+  bucket.ms += rec.ms || 0;
+  if (i >= 0) arr[i] = bucket; else arr.unshift(bucket);
+  arr.sort((a, b) => (a.d < b.d ? 1 : -1));
+  return arr.slice(0, DAILY_CAP);
+}
+// 最近 days 天（含今天这个未满的日桶）可用率与平均延迟；无数据返回 null
+export function uptimeDays(dailyArr, days, now = Date.now()) {
+  const from = dayKey(now - (days - 1) * 24 * 3600 * 1000);
+  const win = (dailyArr || []).filter(x => x.d >= from && x.d <= dayKey(now));
+  const n = win.reduce((s, x) => s + x.n, 0);
+  if (!n) return null;
+  const up = win.reduce((s, x) => s + x.up, 0);
+  const ms = win.reduce((s, x) => s + x.ms, 0);
+  return { pct: Math.round((up / n) * 1000) / 10, avgMs: Math.round(ms / n), n };
+}
 
 export async function kvGetJSON(env, key, fallback) {
   try {
@@ -70,7 +101,34 @@ export async function mutateSites(env, fn, retries = 3) {
   return { error: 'conflict', status: 409, message: '站点列表刚被其他操作修改，请重试' };
 }
 export const getEvents = (env) => kvGetJSON(env, 'events', []);
-export const getSettings = async (env) => Object.assign({ title: '站点总览' }, await kvGetJSON(env, 'settings', {}));
+export const getSettings = async (env) => Object.assign({ title: '站点总览', webhook: '' }, await kvGetJSON(env, 'settings', {}));
+// 掉线/恢复 Webhook 通知（v1.2.0）：站长在设置里填一个 https 地址
+// （自建接收端/机器人转发服务均可），状态翻转落盘后 POST 一份 JSON
+// {source, events:[{t,siteId,name,type,detail}]}。尽力而为：失败只记
+// 日志、绝不拖垮探活落盘；地址仍过 SSRF 校验+DoH 解析校验，防把
+// 本站当跳板打内网。webhook 地址只存 KV settings，公开接口不回显。
+export async function notifyWebhook(env, events) {
+  try {
+    const { webhook } = await getSettings(env);
+    if (!webhook || !events.length) return;
+    const v = validateUrl(webhook);
+    if (!v.ok) { console.error('webhook 地址不合规，已跳过通知'); return; }
+    const host = new URL(v.url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 5000);
+    try {
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && !host.includes(':')) {
+        const dns = await dnsBlocked(host, ctl.signal);
+        if (dns.uncertain || dns.blocked) { console.error('webhook 域名解析不安全，已跳过通知'); return; }
+      }
+      await fetch(v.url, {
+        method: 'POST', signal: ctl.signal, redirect: 'manual',
+        headers: { 'content-type': 'application/json', 'user-agent': 'ym-dash-probe/1.0 (+status check)' },
+        body: JSON.stringify({ source: 'ym-dash', events }),
+      });
+    } finally { clearTimeout(timer); }
+  } catch (e) { console.error('webhook 通知失败（不影响探活落盘）', e); }
+}
 
 // ---- 历史合并存储（histall）----
 // 旧版式每站一个 hist:<id> 键：全量探活一轮要写 N 次（N = 站数），9 站 ×
@@ -89,6 +147,8 @@ export async function loadHistBatch(env, opts = {}) {
   const all = await readJSON(env, HISTALL_KEY, null);
   const batch = {
     sites: (all && typeof all === 'object' && all.sites) || {},
+    daily: (all && typeof all === 'object' && all.daily) || {},
+    kw: (all && typeof all === 'object' && all.kw) || {},
     legacy: {},
     dirty: false,
     touched: new Set(), // 本批次真正 push 过的站：落盘时只合并这些站
@@ -103,6 +163,13 @@ export async function loadHistBatch(env, opts = {}) {
     async push(id, rec) {
       const cur = await batch.get(id);
       batch.sites[id] = [rec, ...cur].slice(0, HIST_CAP);
+      batch.daily[id] = mergeDaily(batch.daily[id], rec);
+      batch.touched.add(id);
+      batch.dirty = true;
+    },
+    // 自动学到的标题关键词（v1.2.0）：与历史同键同轮落盘，不多写 KV
+    setKw(id, kw) {
+      if (kw) batch.kw[id] = kw; else delete batch.kw[id];
       batch.touched.add(id);
       batch.dirty = true;
     },
@@ -127,12 +194,19 @@ export async function loadHistBatch(env, opts = {}) {
         // 检测（定时 + 手动）并发时，后落盘的一轮不会抹掉先落盘那轮
         // 其他站的记录；轮次进行中被删的站也不复活（按 validIds 过滤）。
         const latest = await readJSON(env, HISTALL_KEY, null);
-        const merged = { v: 1, sites: { ...((latest && latest.sites) || {}) } };
+        const merged = {
+          v: 2,
+          sites: { ...((latest && latest.sites) || {}) },
+          daily: { ...((latest && latest.daily) || {}) },
+          kw: { ...((latest && latest.kw) || {}) },
+        };
         for (const id of batch.touched) {
           if (validIds && !validIds.has(id)) continue;
-          merged.sites[id] = batch.sites[id];
+          if (batch.sites[id]) merged.sites[id] = batch.sites[id];
+          if (batch.daily[id]) merged.daily[id] = batch.daily[id];
+          if (batch.kw[id]) merged.kw[id] = batch.kw[id]; else delete merged.kw[id];
         }
-        for (const id of batch.removed) delete merged.sites[id];
+        for (const id of batch.removed) { delete merged.sites[id]; delete merged.daily[id]; delete merged.kw[id]; }
         await kvPutJSON(env, HISTALL_KEY, merged);
         batch.dirty = false;
       }
@@ -168,6 +242,7 @@ export async function loadHistBatch(env, opts = {}) {
           if (pending.every(e => back.some(x => sameEv(x, e)))) break;
         }
         batch.pendingEvents = [];
+        await notifyWebhook(env, pending); // 落盘成功后才通知，通知失败不回滚
       }
       if (batch.pendingStates.size) {
         // 状态与历史/事件同生共死：走到这里说明历史与事件都已落盘，
@@ -210,17 +285,24 @@ export function uptime24h(hist, now = Date.now()) {
 // batch 由 runCheckAll 传入时全轮共用、收尾统一写 histall；单站调用
 // （管理页「检测」按钮）不传 batch，自己加载并立即落盘（仍是 1 次写）。
 export async function checkSite(env, site, batch) {
-  // 与 worker/worker.js 的 checkSite 同步：先过地址安全校验，不合规记 down、不真去探
+  const own = !batch;
+  if (own) batch = await loadHistBatch(env);
+  // 关键词口径（v1.2.0，与 worker/worker.js 同步）：站长填了 keyword 就
+  // 按它查（'-'=关闭）；没填就用此前自动学到的页面标题查；两者都没有时
+  // 本轮只学标题、学到后下一轮起自动校验——不用站长逐站配置也防假活，
+  // 标题被换/变成停放页/错误页时正文不再含原标题，即判异常。
+  const manual = String(site.keyword || '').trim();
+  const learned = batch.kw[site.id] || '';
+  const effective = manual === '-' ? null : (manual || learned || '');
   let rec;
   if (!validateUrl(site.url).ok) {
     rec = { t: Date.now(), up: false, status: 0, ms: 0, err: '地址不安全，已跳过探活' };
   } else {
-    const r = await probeUrl(site.url);
+    const r = await probeUrl(site.url, 10000, effective);
     rec = { t: Date.now(), up: r.up, status: r.status, ms: r.ms, err: r.err || '' };
+    if (!manual && !learned && r.up && r.title) batch.setKw(site.id, r.title);
   }
-
-  const own = !batch;
-  if (own) batch = await loadHistBatch(env);
+  rec.kw = manual === '-' ? 'off' : manual ? 'manual' : learned ? 'auto' : 'learn';
   await batch.push(site.id, rec);
 
   // 状态读用严格版：读失败不能当成「没有旧状态」，否则会凭空造翻转事件
@@ -304,9 +386,15 @@ export async function publicData(env) {
     const state = states[i];
     const last = hist[0] || null;
     if (last) { if (last.up) upCount++; else downCount++; }
+    const daily = batch.daily[s.id] || [];
     out.push({
       id: s.id, name: s.name, url: s.url, note: s.note || '',
+      keyword: s.keyword || '', kwAuto: batch.kw[s.id] || '',
       last, uptime24h: uptime24h(hist, now),
+      uptime7d: uptimeDays(daily, 7, now)?.pct ?? null,
+      uptime30d: uptimeDays(daily, 30, now)?.pct ?? null,
+      uptime90d: uptimeDays(daily, 90, now)?.pct ?? null,
+      avgMs30d: uptimeDays(daily, 30, now)?.avgMs ?? null,
       trend: hist.slice(0, 12).map(h => ({ t: h.t, up: h.up, ms: h.ms })),
       downSince: state && !state.up ? state.since : null,
     });
@@ -327,10 +415,14 @@ export async function siteDetail(env, id) {
   const sites = await getSites(env);
   const site = sites.find(s => s.id === id);
   if (!site) return null;
-  const [hist, events] = await Promise.all([getHist(env, id), getEvents(env)]);
+  const batch = await loadHistBatch(env, { safe: true });
+  const [hist, events] = await Promise.all([batch.get(id), getEvents(env)]);
+  const daily = batch.daily[id] || [];
   return {
-    site: { id: site.id, name: site.name, url: site.url, note: site.note || '' },
+    site: { id: site.id, name: site.name, url: site.url, note: site.note || '', keyword: site.keyword || '', kwAuto: batch.kw[id] || '' },
     uptime24h: uptime24h(hist),
+    uptime7d: uptimeDays(daily, 7), uptime30d: uptimeDays(daily, 30), uptime90d: uptimeDays(daily, 90),
+    daily,
     hist,
     events: events.filter(e => e.siteId === id).slice(0, 50),
   };
@@ -342,12 +434,20 @@ export async function clearSiteHistory(env, id) {
   await env.DASH_KV.delete(`hist:${id}`);
   await env.DASH_KV.delete(`state:${id}`);
   const batch = await loadHistBatch(env);
-  if (batch.sites[id]) {
+  if (batch.sites[id] || batch.daily[id] || batch.kw[id]) {
     delete batch.sites[id];
+    delete batch.daily[id];
+    delete batch.kw[id];
     batch.removed.add(id);
     batch.dirty = true;
     await batch.flush();
   }
+}
+// 站长改了 keyword 时清掉自动学到的标题（旧标题可能已不代表新期望），
+// 下一轮按新口径重新学/校验。低频操作，单独一次 histall 写可接受。
+export async function clearLearnedKw(env, id) {
+  const batch = await loadHistBatch(env);
+  if (batch.kw[id]) { batch.setKw(id, ''); await batch.flush(); }
 }
 // 删站专用：清历史/状态之外，再把事件流里该站的事件一并清掉——
 // 否则删掉的站会继续挂在首页时间线上，直到被 100 条上限自然挤出

@@ -21,3 +21,4 @@ jobs:
           node tests/probe-dns.mjs
           node tests/store-events-session.mjs
           node tests/c-fixes.mjs
+          node tests/keyword-history.mjs

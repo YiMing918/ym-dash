@@ -179,13 +179,48 @@ export async function dnsBlocked(host, signal) {
 // 2xx/3xx 正常，4xx（含 401 要登录、403 拒绝、429 限流）说明服务器在应答、
 // 同样记 up，状态码照实记录给前端展示；只有连不上/超时（status 0）与
 // 5xx（服务器自己出错）记 down。
-// 返回 { up, status(0=没拿到响应), ms, err }
+// 返回 { up, status(0=没拿到响应), ms, err, title }
+// 关键词校验（v1.2.0，借 UptimeFlare 思路防「200 但内容是错的」假活）：
+// keyword 为非空字符串时，最终响应是 2xx 就读正文（上限 256KB）查关键词
+// （大小写不敏感子串），查不到记 down；keyword='' 表示还没学到期望内容，
+// 只把页面 <title> 带回给调用方学下来当自动关键词；keyword=null 表示站长
+// 明确关闭校验（站点 keyword 填 '-'），不读正文。4xx 不做关键词校验：
+// 401/403 页面本来就没有正文内容，死活口径仍按「服务器在应答」记 up。
 const MAX_HOPS = 5;
-export async function probeUrl(url, timeoutMs = 10000) {
+export const KEYWORD_BODY_CAP = 256 * 1024;
+export function extractTitle(body) {
+  const text = String(body || '');
+  const m = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+    || text.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+    || text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  if (!m) {
+    // 非 HTML（如 JSON 接口）：学首个顶层键名当标记，内容被换成 HTML 页时查不到即报警
+    const j = text.match(/^\s*\{\s*"([A-Za-z0-9_]+)"/);
+    return j ? '"' + j[1] + '"' : '';
+  }
+  return m[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+async function readBodyCapped(res) {
+  if (!res.body || !res.body.getReader) return await res.text();
+  const reader = res.body.getReader();
+  const dec = new TextDecoder('utf-8', { fatal: false });
+  let out = '', bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    out += dec.decode(value, { stream: true });
+    if (bytes >= KEYWORD_BODY_CAP) { try { await reader.cancel(); } catch { /* 忽略 */ } break; }
+  }
+  out += dec.decode();
+  return out;
+}
+export async function probeUrl(url, timeoutMs = 10000, keyword = '') {
   const started = Date.now();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  const done = (up, status, err = '') => ({ up, status, ms: Date.now() - started, err });
+  const done = (up, status, err = '', title = '') => ({ up, status, ms: Date.now() - started, err, title });
   try {
     let current = url;
     const visited = new Set(); // L1：自环重定向去重，别白烧子请求
@@ -208,8 +243,16 @@ export async function probeUrl(url, timeoutMs = 10000) {
         headers: { 'user-agent': 'ym-dash-probe/1.0 (+status check)' },
       });
       const status = res.status || 0;
-      // 不读正文，及时释放连接
-      try { if (res.body && res.body.cancel) await res.body.cancel(); } catch { /* 忽略 */ }
+      const isRedirect = status >= 300 && status < 400 && res.headers.get('location');
+      // 只有最终 2xx 且要做关键词校验/学标题时才读正文（上限 256KB），
+      // 其余情况不读正文、及时释放连接（与旧行为一致）
+      let body = null;
+      if (!isRedirect && status >= 200 && status < 300 && keyword !== null) {
+        try { body = await readBodyCapped(res); }
+        catch { body = null; }
+      } else {
+        try { if (res.body && res.body.cancel) await res.body.cancel(); } catch { /* 忽略 */ }
+      }
       if (status >= 300 && status < 400) {
         const loc = res.headers.get('location');
         if (!loc) return done(true, status); // 无 Location 的 3xx，按可用计（与旧行为一致）
@@ -219,7 +262,14 @@ export async function probeUrl(url, timeoutMs = 10000) {
         continue;
       }
       if (status >= 500) return done(false, status, `HTTP ${status}`);
-      return done(true, status);
+      if (status >= 200 && status < 300 && keyword) {
+        if (body == null) return done(false, status, `关键词校验失败：正文读取失败（HTTP ${status}）`);
+        if (!body.toLowerCase().includes(String(keyword).toLowerCase())) {
+          return done(false, status, `关键词校验失败：正文未含「${keyword}」（HTTP ${status}，疑似假活/内容被换）`, extractTitle(body));
+        }
+        return done(true, status, '', extractTitle(body));
+      }
+      return done(true, status, '', body ? extractTitle(body) : '');
     }
     return done(false, 0, '重定向次数过多');
   } catch (e) {

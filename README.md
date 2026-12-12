@@ -2,7 +2,7 @@
 
 **自部署的网站状态总览（Status Dashboard）**：把你名下的网站都挂在这一页上——系统每 30 分钟自动探活（Probe，就是「定时去访问一遍你的网站，看它还活着没」）一遍，留历史、算可用率（Uptime）、记掉线与恢复事件。访客打开是只读的公开状态页；站长登录后在页面上点着就能加站、改站、删站，全程不用碰代码。整套跑在 Cloudflare 免费额度里，不需要服务器。
 
-[![Version](https://img.shields.io/badge/version-v1.1.9-blue)](https://github.com/YiMing918/ym-dash/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages-orange) ![Workers KV](https://img.shields.io/badge/Storage-Workers%20KV-blue) ![Cron Worker](https://img.shields.io/badge/Cron-Worker-purple)
+[![Version](https://img.shields.io/badge/version-v1.2.0-blue)](https://github.com/YiMing918/ym-dash/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages-orange) ![Workers KV](https://img.shields.io/badge/Storage-Workers%20KV-blue) ![Cron Worker](https://img.shields.io/badge/Cron-Worker-purple)
 
 **[下载最新版](https://github.com/YiMing918/ym-dash/releases/latest) · [视频教程](https://youtu.be/aFhVeUQ3Yvw)**
 
@@ -50,7 +50,8 @@
 | 公开状态页 | 未登录即可看：每站状态灯、HTTP 状态码、延迟、24h 可用率，无敏感信息 |
 | 自动探活 | 独立 Cron Worker 每 30 分钟全量探活一遍，结果写入 KV，不打开页面也在测 |
 | 历史与趋势 | 每站保留最近 96 条检测；列表带最近 12 次小趋势条，详情有 24h 延迟走势图与逐条历史 |
-| 可用率 | 24 小时可用率按历史记录现算，不是摆设数字 |
+| 可用率 | 24 小时可用率按历史记录现算；另有 7/30/90 天可用率与 30 天平均延迟（按天聚合保留 90 天） |
+| 关键词校验 | 防「200 但内容是错的」假活：可给每站填期望关键词，正文不含即判异常；留空则自动学页面标题来校验，填 `-` 关闭 |
 | 事件记录 | 掉线 / 恢复自动记账（最近 100 条），含时间和原因摘要 |
 | 掉线告警条 | 有站异常时页面顶部置红条：站名 + 已掉线时长 |
 | 站长管理 | 登录后页面上添加 / 编辑 / 删除站点、单站重测、全部重测、改站点标题 |
@@ -832,6 +833,14 @@ LICENSE MIT 许可证
 | 在岗说明 | 直接打开探活 Worker 地址时它回的一句话，用来确认 Worker 本人活着、在岗 |
 
 ## 更新日志
+
+### v1.2.0（2026-12-12）· 关键词校验 + 90 天可用率（借 UptimeFlare 思路）
+
+- **关键词校验防假活**：以前只看状态码，站点被换成停放页/错误页但仍回 200 时会误报正常。现在最终响应是 2xx 时会读正文（上限 256KB）校验：站长在编辑站点时填了「期望关键词」就按它查，查不到判异常并写明原因；留空则自动学页面 `<title>` 当期望内容，下一轮起自动校验（标题被换即报警）；填 `-` 关闭。4xx（401/403/429）不做关键词校验，仍按「服务器在应答」记正常，旧口径不变。改关键词或改网址会自动清掉学到的旧标题、重新学。
+- **90 天历史**：逐条历史仍是每站最近 96 条（约 48 小时）；新增按天聚合（每天总次数/正常次数/延迟总和，按北京时间切日，保留 90 天），卡片显示 7/30/90 天可用率与 30 天平均延迟，详情里有逐日记录。日聚合与历史存在同一个 KV 键、同一轮同一次写，KV 写入次数零增加（仍是每轮约 3 次、每天约 150 次量级）。
+- **掉线通知 Webhook**：站点设置里可填一个 https 地址，状态翻转（掉线/恢复）落盘后 POST 一份 JSON `{source, events}` 过去，可接自建接收端或机器人转发服务；留空不通知，地址只存 KV、公开接口不回显，发送失败不影响探活。
+- 站点侧与探活 Worker 两份实现同步修改；新增定向测试 `tests/keyword-history.mjs` 并接入 CI。
+
 
 ### v1.1.9（2026-11-26）· 状态与历史/事件同生共死（外部审查后修复）
 

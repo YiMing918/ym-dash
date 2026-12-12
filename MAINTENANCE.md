@@ -6,8 +6,8 @@
 
 | 键 | 内容 | 谁写 | 备注 |
 |---|---|---|---|
-| `sites` | 站点数组 `[{id,name,url,note,createdAt}]` | 管理 API | 删站时同步保存新数组 |
-| `histall` | 全部站点的最近 96 条检测 `{v:1, sites:{<siteId>:[{t,up,status,ms,err}]}}`，新在前 | API 探活 / Worker | 一轮全量探活只写 1 次（合并存储，见 store.js 的 loadHistBatch）；删站时连带移除该站条目 |
+| `sites` | 站点数组 `[{id,name,url,note,keyword,createdAt}]` | 管理 API | `keyword` 为期望关键词（空=自动学标题，`-`=关闭校验，v1.2.0）；删站时同步保存新数组 |
+| `histall` | 全部站点的最近 96 条检测 + 90 天日聚合 + 自动学到的标题关键词 `{v:2, sites:{<siteId>:[{t,up,status,ms,err,kw}]}, daily:{<siteId>:[{d,n,up,ms}]}, kw:{<siteId>:标题}}`，新在前 | API 探活 / Worker | 一轮全量探活只写 1 次（合并存储，见 store.js 的 loadHistBatch；日聚合/关键词同键同写、零增写）；删站时连带移除该站条目；旧 v1 数据无 daily/kw 字段时自动补齐 |
 | `hist:<siteId>` | 旧版式历史键（同上结构的单站数组） | —（不再写入） | 只读回退：合并键里没有该站时读它衔接存量历史；删站时连带删除，可手动清理 |
 | `state:<siteId>` | 当前状态 `{up, since}` | 同上 | 算掉线时长、判定状态变化生成事件；删站时连带删除 |
 | `events` | 最近 100 条事件 `[{t,siteId,name,type:'down'\|'up',detail}]`，新在前 | 同上 | 删站时连带删除该站事件（deleteSiteData）；改网址不清事件，站还在、事件仍是它的历史 |
@@ -28,7 +28,7 @@ Worker 独立部署、不能跨目录 import，探活逻辑全仓有**两份实�
 | 落库 `checkSite` / 全量 `runCheckAll` | `functions/_lib/store.js` | `worker/worker.js` 内同名函数 |
 | 容量常量 | `store.js` 的 `HIST_CAP` / `EVENTS_CAP` | `worker.js` 顶部同名常量 |
 
-改动清单口诀：搜全仓 `probeUrl` 与 `validateUrl`，命中的实现只有这两处；改完两边都过一遍 `node --check`，再跑 `node scripts/smoke.mjs`（其中场景 E 专门守 Worker 侧的 SSRF 副本）。
+改动清单口诀：搜全仓 `probeUrl` 与 `validateUrl`，命中的实现只有这两处；改完两边都过一遍 `node --check`，再跑 `node scripts/smoke.mjs`（其中场景 E 专门守 Worker 侧的 SSRF 副本）。v1.2.0 起同步面还包括关键词校验（`extractTitle`/`readBodyCapped`）、日聚合（`dayKey`/`mergeDaily`/`DAILY_CAP`）与 `checkSite` 的关键词口径，两份都要改。
 
 网址校验两边都有，别删任何一边的：站点侧 `checkSite` 探活前先过 `validateUrl`（加站/改站时还校验过一次），Worker 侧再守一层——防的是有人绕过 API 直接往 KV 塞内网地址时 Worker 照单全收去探。重定向是手动逐跳跟随并逐跳复检的（`probeUrl` 内，最多 5 跳），不要改回 `redirect: 'follow'`，自动跟随的第二跳起没人校验。
 

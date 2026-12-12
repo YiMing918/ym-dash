@@ -1,5 +1,5 @@
 // router.js — API 路由（functions/api/[[path]].js 只做一行转发到这里，方便本地冒烟直调）
-import { getSites, getSitesStrict, mutateSites, newId, runCheckAll, checkSite, publicData, siteDetail, deleteSiteData, clearSiteHistory, kvPutJSON, getSettings } from './store.js';
+import { getSites, getSitesStrict, mutateSites, newId, runCheckAll, checkSite, publicData, siteDetail, deleteSiteData, clearSiteHistory, clearLearnedKw, kvPutJSON, getSettings } from './store.js';
 import { validateUrl, estimateProbeCost, SUBREQUEST_BUDGET } from './probe.js';
 import { getAdmin, setupAdmin, verifyLogin, createSession, destroySession, getSessionUser, sessionCookie, clearCookie, safeEq, isLocked, noteGuardFail } from './auth.js';
 
@@ -43,10 +43,14 @@ function cleanSiteInput(b) {
   // 网址悄悄改成另一个地址存下来，站长还以为监控的是原地址
   if (urlRaw.length > 500) return { error: '网址过长（上限 500 字）' };
   const note = String(b?.note || '').trim().slice(0, 200);
+  // 期望关键词（v1.2.0）：可空=自动学页面标题校验；填 '-'=关闭校验。
+  // 超长直接报错不截断（同网址 L7 口径：截断会把期望内容悄悄改掉）
+  const keyword = String(b?.keyword || '').trim();
+  if (keyword.length > 80) return { error: '关键词过长（上限 80 字）' };
   if (!name) return { error: '站名不能为空' };
   const v = validateUrl(urlRaw);
   if (!v.ok) return { error: v.error };
-  return { name, url: v.url, note };
+  return { name, url: v.url, note, keyword };
 }
 
 export async function handle({ request, env }) {
@@ -171,11 +175,12 @@ export async function handle({ request, env }) {
       const b = await bodyJSON(request);
       const v = cleanSiteInput(b);
       if (v.error) return fail(400, v.error);
-      let updated = null, urlChanged = false;
+      let updated = null, urlChanged = false, kwChanged = false;
       const r = await mutateSites(env, (list) => {
         const site = list.find(s => s.id === id);
         if (!site) return { error: 'notfound', status: 404, message: '站点不存在' };
         urlChanged = v.url !== site.url;
+        kwChanged = v.keyword !== (site.keyword || '');
         if (urlChanged) {
           // H4：改址后整轮预算同样不能超（口径同加站）
           const used = list.reduce((sum, x) => sum + estimateProbeCost(x.id === id ? v.url : x.url), 0);
@@ -193,6 +198,10 @@ export async function handle({ request, env }) {
       if (urlChanged) {
         try { await clearSiteHistory(env, id); }
         catch (e) { console.error('改站后清理旧历史失败（站点已保存）', id, e); }
+      } else if (kwChanged) {
+        // 关键词口径变了：清掉自动学到的旧标题，下一轮重新学（同 M5 口径吞错）
+        try { await clearLearnedKw(env, id); }
+        catch (e) { console.error('改站后清理自动关键词失败（站点已保存）', id, e); }
       }
       return ok({ site: updated });
     }
@@ -222,12 +231,23 @@ export async function handle({ request, env }) {
       const results = await runCheckAll(env);
       return ok({ results, data: await publicData(env) });
     }
+    if (method === 'GET' && path === '/api/settings') {
+      const s = await getSettings(env);
+      return ok({ title: s.title, webhook: s.webhook || '' });
+    }
     if (method === 'PUT' && path === '/api/settings') {
       const b = await bodyJSON(request);
-      const title = String(b?.title || '').trim().slice(0, 40);
+      const cur = await getSettings(env);
+      const title = b?.title == null ? cur.title : String(b.title).trim().slice(0, 40);
       if (!title) return fail(400, '标题不能为空');
-      await kvPutJSON(env, 'settings', { title });
-      return ok({ title });
+      let webhook = cur.webhook || '';
+      if (b?.webhook != null) {
+        webhook = String(b.webhook).trim();
+        if (webhook.length > 500) return fail(400, 'Webhook 地址过长（上限 500 字）');
+        if (webhook && !validateUrl(webhook).ok) return fail(400, 'Webhook 地址不合规：' + validateUrl(webhook).error);
+      }
+      await kvPutJSON(env, 'settings', { title, webhook });
+      return ok({ title, webhook });
     }
 
     return fail(404, '接口不存在');

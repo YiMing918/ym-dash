@@ -94,6 +94,8 @@
     <label>站名（Name）</label><input id="fName" placeholder="例如：我的博客">
     <label>网址（URL，只允许 http/https）</label><input id="fUrl" placeholder="https://example.com">
     <label>备注（Note，可空）</label><input id="fNote" placeholder="例如：主站，每日备份">
+    <label>期望关键词（Keyword，可空）</label><input id="fKeyword" placeholder="正文必须含这个词才算活；留空=自动学页面标题校验，填 - 关闭">
+    <div id="fKwAuto" style="color:var(--muted);font-size:12.5px;margin-top:4px;"></div>
     <div style="margin-top:12px; display:flex; gap:8px;">
       <button class="primary" id="fSave">保存</button>
       <button id="fCancel">取消</button>
@@ -102,8 +104,9 @@
   </div>
 
     <div class="panel hidden" id="titlePanel">
-    <h3>改标题</h3>
+    <h3>站点设置</h3>
     <label>站点标题</label><input id="fTitle" placeholder="例如：我的站点总览">
+    <label>掉线通知 Webhook（可空）</label><input id="fWebhook" placeholder="https://… 状态翻转时 POST {source,events} 到这里，留空不通知">
     <div style="margin-top:12px; display:flex; gap:8px;">
       <button class="primary" id="fTitleSave">保存</button>
       <button id="fTitleCancel">取消</button>
@@ -117,7 +120,7 @@
     <div class="ev" id="events">—</div>
   </div>
 
-  <footer>ym-dash · 每 30 分钟自动探活一次 · 探活结果是 Cloudflare 出口视角，不代表访客本地网络</footer>
+  <footer>ym-dash v1.2.0 · 每 30 分钟自动探活一次 · 含关键词校验与 90 天可用率 · 探活结果是 Cloudflare 出口视角，不代表访客本地网络</footer>
 </div>
 <script>
 'use strict';
@@ -198,7 +201,7 @@ function render() {
 
   // 站长工具
   $('#adminTools').innerHTML = me.user
-    ? `<button class="sm primary" onclick="showAdd()">＋ 添加站点</button> <button class="sm" onclick="checkAll(this)">全部重测</button> <button class="sm" onclick="editTitle()">改标题</button>`
+    ? `<button class="sm primary" onclick="showAdd()">＋ 添加站点</button> <button class="sm" onclick="checkAll(this)">全部重测</button> <button class="sm" onclick="editTitle()">站点设置</button>`
     : '';
 
   // 站点列表
@@ -236,6 +239,8 @@ function cardHTML(s) {
       <span>状态 <b class="${last && !last.up ? 'bad' : ''}">${statusTxt}</b></span>
       <span>延迟 <b>${last ? last.ms + ' ms' : '—'}</b></span>
       <span>24h 可用率 <b>${s.uptime24h == null ? '—' : s.uptime24h + ' %'}</b></span>
+      <span>7/30/90天 <b>${[s.uptime7d, s.uptime30d, s.uptime90d].map(v => v == null ? '—' : v + '%').join(' / ')}</b></span>
+      ${s.avgMs30d != null ? `<span>30天平均延迟 <b>${s.avgMs30d} ms</b></span>` : ''}
       <span>最近检测 <b>${fmtTime(last && last.t)}</b></span>
       ${last && !last.up && last.err ? `<span class="bad">${esc(last.err)}</span>` : ''}
     </div>
@@ -265,7 +270,10 @@ async function toggleDetail(id) {
       chart = `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${line}" fill="none" stroke="var(--accent)" stroke-width="2"/></svg>
         <div style="font-size:12px;color:var(--muted)">最近 24 小时延迟走势（峰值 ${max} ms）</div>`;
     }
-    box.innerHTML = chart +
+    const dailyTxt = (d.daily && d.daily.length)
+      ? `<div style="font-size:12.5px;color:var(--muted);margin-top:8px;">90 天日记录（新在前）：${d.daily.slice(0, 14).map(x => `${x.d.slice(5)} ${x.n ? Math.round(x.up / x.n * 1000) / 10 : '—'}%`).join(' · ')}${d.daily.length > 14 ? ' · …共 ' + d.daily.length + ' 天' : ''}</div>` : '';
+    const kwTxt = `<div style="font-size:12.5px;color:var(--muted);margin-top:4px;">关键词校验：${d.site.keyword === '-' ? '已关闭' : d.site.keyword ? '手动「' + esc(d.site.keyword) + '」' : d.site.kwAuto ? '自动（页面标题「' + esc(d.site.kwAuto) + '」）' : '学习中（下轮起按页面标题校验）'}</div>`;
+    box.innerHTML = chart + dailyTxt + kwTxt +
       `<div class="hist" style="margin-top:8px;">${d.hist.map(h => `<div>${h.up ? '🟢' : '🔴'} ${fmtTime(h.t)} · ${h.status ? 'HTTP ' + h.status : '无响应'} · ${h.ms} ms${h.err ? ' · ' + esc(h.err) : ''}</div>`).join('') || '暂无历史'}</div>` +
       (d.events.length ? `<div class="ev" style="margin-top:8px;">${d.events.map(e => `<div>${e.type === 'down' ? '🔴 掉线' : '🟢 恢复'} · ${esc(e.detail || '')} · ${fmtTime(e.t)}</div>`).join('')}</div>` : '');
   } catch (e) { box.innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
@@ -307,7 +315,7 @@ async function doLogout() { await api('POST', '/api/logout'); await load(); }
 function showAdd() {
   state.editingId = null;
   $('#editTitle').textContent = '添加站点';
-  $('#fName').value = ''; $('#fUrl').value = ''; $('#fNote').value = ''; $('#fMsg').textContent = '';
+  $('#fName').value = ''; $('#fUrl').value = ''; $('#fNote').value = ''; $('#fKeyword').value = ''; $('#fKwAuto').textContent = ''; $('#fMsg').textContent = '';
   $('#editPanel').classList.remove('hidden');
   $('#editPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
@@ -316,13 +324,15 @@ function showEdit(id) {
   if (!s) return;
   state.editingId = id;
   $('#editTitle').textContent = '编辑站点';
-  $('#fName').value = s.name; $('#fUrl').value = s.url; $('#fNote').value = s.note || ''; $('#fMsg').textContent = '';
+  $('#fName').value = s.name; $('#fUrl').value = s.url; $('#fNote').value = s.note || ''; $('#fKeyword').value = s.keyword || '';
+  $('#fKwAuto').textContent = (!s.keyword && s.kwAuto) ? '当前自动校验标题：「' + s.kwAuto + '」（留空继续自动，填词改手动，填 - 关闭）' : '';
+  $('#fMsg').textContent = '';
   $('#editPanel').classList.remove('hidden');
   $('#editPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 $('#fCancel').onclick = () => $('#editPanel').classList.add('hidden');
 $('#fSave').onclick = async () => {
-  const body = { name: $('#fName').value, url: $('#fUrl').value, note: $('#fNote').value };
+  const body = { name: $('#fName').value, url: $('#fUrl').value, note: $('#fNote').value, keyword: $('#fKeyword').value };
   try {
     if (state.editingId) await api('PUT', '/api/sites/' + encodeURIComponent(state.editingId), body);
     else await api('POST', '/api/sites', body);
@@ -356,8 +366,10 @@ async function checkAll(btn) {
   try { await api('POST', '/api/check'); } catch (e) { alert(e.message); }
   await load();
 }
-function editTitle() {
+async function editTitle() {
   $('#fTitle').value = (state.data && state.data.title) || '站点总览';
+  $('#fWebhook').value = '';
+  try { const s = await api('GET', '/api/settings'); $('#fWebhook').value = s.webhook || ''; } catch { /* 读不到就留空，保存时后端保留原值需谨慎：见保存逻辑 */ }
   $('#fTitleMsg').textContent = '';
   $('#titlePanel').classList.remove('hidden');
   $('#titlePanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -368,7 +380,7 @@ $('#fTitleSave').onclick = async () => {
   const t = $('#fTitle').value.trim();
   if (!t) { $('#fTitleMsg').textContent = '标题不能为空'; return; }
   try {
-    await api('PUT', '/api/settings', { title: t });
+    await api('PUT', '/api/settings', { title: t, webhook: $('#fWebhook').value.trim() });
     $('#titlePanel').classList.add('hidden');
     await load();
   } catch (e) { $('#fTitleMsg').textContent = e.message; }
