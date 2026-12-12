@@ -176,9 +176,14 @@ function render() {
 
   // 顶部告警：有异常站时置顶红条
   const downs = (d ? d.sites : []).filter(s => s.last && !s.last.up);
-  $('#alertBox').innerHTML = downs.length
-    ? `<div class="alert">⚠ ${downs.map(s => `<b>${esc(s.name)}</b> 已掉线 ${fmtDur(Date.now() - (s.downSince || (s.last && s.last.t) || Date.now()))}`).join('；')}</div>`
-    : '';
+  // 探活停摆自检：超过 2 小时没新一轮（正常每 30 分钟一轮），页面状态
+  // 已不可信，必须明说而不是拿旧数据装正常（看门狗工作流也会开 issue）
+  const stale = d && d.sites.length && (!d.checkedAt || Date.now() - d.checkedAt > 2 * 3600 * 1000);
+  $('#alertBox').innerHTML =
+    (stale ? `<div class="alert">⚠ 探活可能已停摆：最近检测是 ${d.checkedAt ? fmtTime(d.checkedAt) : '无记录'}（正常每 30 分钟一轮），下方状态为旧数据，请查探活 Worker 的 Cron。</div>` : '') +
+    (downs.length
+      ? `<div class="alert">⚠ ${downs.map(s => `<b>${esc(s.name)}</b> 已掉线 ${fmtDur(Date.now() - (s.downSince || (s.last && s.last.t) || Date.now()))}`).join('；')}</div>`
+      : '');
 
   // 示例模式提示
   $('#demoBox').innerHTML = (d && d.sites.length === 0)

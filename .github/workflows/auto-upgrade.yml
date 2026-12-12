@@ -12,6 +12,7 @@ on:
 permissions:
   contents: write
   actions: write
+  issues: write
 
 concurrency:
   group: auto-upgrade-ym-dash
@@ -31,10 +32,7 @@ jobs:
           npm ci --no-audit --no-fund
       - name: 跑仓库测试（不过不提交）
         run: |
-          node scripts/smoke.mjs
-          node tests/probe-dns.mjs
-          node tests/store-events-session.mjs
-          node tests/c-fixes.mjs
+          npm test
       - name: 备配置并验工具链（生成 Worker 配置 + 验 wrangler 能跑、令牌能连）
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -66,3 +64,32 @@ jobs:
             gh workflow run deploy-worker.yml --ref main
             echo "已提交升级并触发正式部署。"
           fi
+      - name: 大版本感知（跨大版本不自动升，开 issue 留痕不静默过期）
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT=$(npm outdated --json 2>/dev/null || true)
+          MAJORS=$(echo "$OUT" | node -e "
+          let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{
+            try{const o=JSON.parse(d||'{}');
+            const rows=Object.entries(o).filter(([k,v])=>v.latest&&v.current&&v.latest.split('.')[0]!==v.current.split('.')[0])
+              .map(([k,v])=>'- '+k+': 当前 '+v.current+' → 最新 '+v.latest+'（跨大版本，未自动升）');
+            console.log(rows.join('\n'));}catch{console.log('')}
+          })")
+          if [ -z "$MAJORS" ]; then echo "没有跨大版本的依赖更新。"; exit 0; fi
+          echo "$MAJORS"
+          TITLE="依赖大版本更新待评估"
+          EXIST=$(gh issue list --state open --search "$TITLE in:title" --json number --jq 'length')
+          if [ "$EXIST" != "0" ]; then echo "已有同名 open issue，不重复开。"; exit 0; fi
+          printf '每周自动试升级感知到跨大版本依赖（自动升级只跟锁文件允许的范围，大版本可能有破坏性变化，不自动升）：\n\n%s\n\n评估后手动升 package.json 范围并跑全套测试。\n' "$MAJORS" > /tmp/major.md
+          gh issue create --title "$TITLE" --body-file /tmp/major.md
+      - name: 失败留痕（开 issue，不静默失败）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="自动试升级失败"
+          EXIST=$(gh issue list --state open --search "$TITLE in:title" --json number --jq 'length')
+          if [ "$EXIST" != "0" ]; then echo "已有同名 open issue，不重复开。"; exit 0; fi
+          gh issue create --title "$TITLE" --body "每周自动试升级本次失败，仓库与线上保持原样（不过不提交）。日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

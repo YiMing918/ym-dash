@@ -1,0 +1,63 @@
+name: watchdog
+
+# 探活看门狗（每 6 小时）：独立于 Cloudflare 之外检查总览站本身——
+# 首页能打开、/api/public 正常、最近检测时间不陈旧（>2 小时没新一轮
+# 说明 Cron Worker 探活可能停摆）。异常开 issue 留痕（同标题不重复开）。
+# 站点地址读仓库变量 SITE_URL（与 deploy-worker 自检同变量），没配就跳过。
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: watchdog-ym-dash
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检查总览站与探活新鲜度
+        id: probe
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          if [ -z "$SITE_URL" ]; then
+            echo "未配置仓库变量 SITE_URL，跳过看门狗检查（配上后每 6 小时自动巡检）。"
+            echo "code=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          set +e
+          curl -sf --max-time 30 "${SITE_URL%/}/api/public" -o /tmp/pub.json
+          CURL=$?
+          if [ "$CURL" != "0" ]; then
+            echo "总览站 /api/public 拉取失败（curl 退出码 $CURL）" > /tmp/watch.md
+            echo "code=2" >> "$GITHUB_OUTPUT"; cat /tmp/watch.md; exit 0
+          fi
+          node -e "
+          const d = require('/tmp/pub.json').data;
+          const ageMin = d.checkedAt ? Math.round((Date.now() - d.checkedAt) / 60000) : null;
+          const lines = ['站点总数 ' + d.counts.total + '，正常 ' + d.counts.up + '，异常 ' + d.counts.down,
+            '最近检测：' + (ageMin == null ? '无记录' : ageMin + ' 分钟前')];
+          let bad = '';
+          if (!d.counts.total) bad = '站点列表为空（KV 数据可能丢失）';
+          else if (ageMin == null || ageMin > 120) bad = '探活超过 2 小时没新一轮，Cron Worker 可能停摆';
+          require('fs').writeFileSync('/tmp/watch.md', (bad ? bad + '\n' : '') + lines.join('\n') + '\n');
+          process.exit(bad ? 2 : 0);
+          "
+          CODE=$?
+          cat /tmp/watch.md
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+      - name: 异常开 issue 留痕
+        if: steps.probe.outputs.code == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="看门狗：总览探活异常"
+          EXIST=$(gh issue list --state open --search "$TITLE in:title" --json number --jq 'length')
+          if [ "$EXIST" != "0" ]; then echo "已有同名 open issue，不重复开。"; exit 0; fi
+          { echo "每 6 小时看门狗巡检发现异常，请查 Cloudflare 上探活 Worker 的 Cron 与 KV 绑定（维修手册见 MAINTENANCE.md）。"; echo; cat /tmp/watch.md; } > /tmp/issue.md
+          gh issue create --title "$TITLE" --body-file /tmp/issue.md
