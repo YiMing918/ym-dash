@@ -12,7 +12,7 @@
 | `state:<siteId>` | 当前状态 `{up, since}` | 同上 | 算掉线时长、判定状态变化生成事件；删站时连带删除 |
 | `events` | 最近 100 条事件 `[{t,siteId,name,type:'down'\|'up',detail}]`，新在前 | 同上 | 删站时连带删除该站事件（deleteSiteData）；改网址不清事件，站还在、事件仍是它的历史 |
 | `meta` | `{lastCheckAt}` 最近一次全量探活时间 | 同上 | 页面汇总条的「最近检测」 |
-| `settings` | `{title}` 站点标题 | 管理 API | 缺失时默认「站点总览」 |
+| `settings` | `{title, webhook}` 站点标题 + 掉线通知 Webhook 地址（可空，v1.2.0） | 管理 API | 缺失时默认「站点总览」；webhook 只存 KV、公开接口不回显 |
 | `admin` | `{username,salt,hash,pwv,iter,ver,createdAt}` 站长账号（pwv=密码哈希版本、iter=PBKDF2 迭代数、ver=会话版本，重设账号时换新 ver 使旧会话全失效） | 初始化接口 | **删掉此键 = 回到未初始化状态**（重新初始化即重置密码）；v1.1.5 起 admin 不存在期间旧会话一律失效 |
 | `session:<sha256(token)>` | `{username, exp, ver}` 会话，7 天过期（KV 侧同步设 TTL）；键名只存令牌的 SHA-256、Cookie 里仍是原文，KV 泄露时键名不能直接当令牌用（v1.1.2 起；此前 `session:<token>` 的存量会话改版后自动失效，重登一次即可） | 登录 / 初始化 | `ver` 与 admin 的一致才有效：重设站长账号后旧会话全体失效；也可批量删以前缀 `session:` 开头的键踢掉所有登录 |
 | （登录失败计数，不占 KV） | 计数存进程内存（v1.1.3 起，见 auth.js 的 C-21 说明）：`{fails, lockUntil}` 按来源 IP 分开，闲置 15 分钟过期 | 登录接口 | 按 IP 分开锁：连错 5 次只锁那个 IP 15 分钟，锁不住别人；存量 `login_guard:*` 旧键不再读写、随原 TTL 自然过期 |
@@ -31,6 +31,21 @@ Worker 独立部署、不能跨目录 import，探活逻辑全仓有**两份实�
 改动清单口诀：搜全仓 `probeUrl` 与 `validateUrl`，命中的实现只有这两处；改完两边都过一遍 `node --check`，再跑 `node scripts/smoke.mjs`（其中场景 E 专门守 Worker 侧的 SSRF 副本）。v1.2.0 起同步面还包括关键词校验（`extractTitle`/`readBodyCapped`）、日聚合（`dayKey`/`mergeDaily`/`DAILY_CAP`）与 `checkSite` 的关键词口径，两份都要改。
 
 网址校验两边都有，别删任何一边的：站点侧 `checkSite` 探活前先过 `validateUrl`（加站/改站时还校验过一次），Worker 侧再守一层——防的是有人绕过 API 直接往 KV 塞内网地址时 Worker 照单全收去探。重定向是手动逐跳跟随并逐跳复检的（`probeUrl` 内，最多 5 跳），不要改回 `redirect: 'follow'`，自动跟随的第二跳起没人校验。
+
+## 看门狗与掉线报警（watchdog 工作流，v1.3.0）
+
+每小时（cron `7 * * * *`）在 GitHub Actions 里拉仓库变量 `SITE_URL` 的 `/api/public`，两类单、都靠标题去重、恢复自动关：
+
+| 单 | 标题 | 开单条件 | 关单条件 |
+|---|---|---|---|
+| 停摆 | 看门狗：总览探活异常 | 接口拉不到 / 站点列表为空 / 最近检测超 2 小时 | 巡检恢复正常 |
+| 掉线 | 掉线报警：有站点异常 | 某站连续两轮异常（`scripts/down-alert.mjs` 判定；首测即异常也报，单轮抖动不报） | 全部恢复 |
+
+- 掉线单正文带机器标记 `<!-- ym-dash-down-alert v1 ids=... -->`（站点 id 列表）作去重名单，**手动改标题或删标记会让去重失效**；名单未变不留言，变化才留言（新增/恢复点名）。
+- 隐私：只写站名 + 脱敏原因，绝不写网址/域名/IP；改判定逻辑时别把 `url/note/keyword` 带进 issue。
+- 数据陈旧（超 2 小时）时掉线判定直接跳过，不据旧数据开/关单。
+- 手动验：Actions → watchdog → Run workflow，可勾 dry_run 或选 simulate=down/recovery/ok（合成数据、强制不写单）；真跑全绿应不开新单。
+- 前提：仓库变量 `SITE_URL` 已配；没配整步跳过（日志写明），探活本身不受影响。Webhook 通知与本报警并存、互不依赖。
 
 ## 故障对照
 

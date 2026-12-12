@@ -2,7 +2,7 @@
 
 **自部署的网站状态总览（Status Dashboard）**：把你名下的网站都挂在这一页上——系统每 30 分钟自动探活（Probe，就是「定时去访问一遍你的网站，看它还活着没」）一遍，留历史、算可用率（Uptime）、记掉线与恢复事件。访客打开是只读的公开状态页；站长登录后在页面上点着就能加站、改站、删站，全程不用碰代码。整套跑在 Cloudflare 免费额度里，不需要服务器。
 
-[![Version](https://img.shields.io/badge/version-v1.2.0-blue)](https://github.com/YiMing918/ym-dash/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages-orange) ![Workers KV](https://img.shields.io/badge/Storage-Workers%20KV-blue) ![Cron Worker](https://img.shields.io/badge/Cron-Worker-purple)
+[![Version](https://img.shields.io/badge/version-v1.3.0-blue)](https://github.com/YiMing918/ym-dash/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages-orange) ![Workers KV](https://img.shields.io/badge/Storage-Workers%20KV-blue) ![Cron Worker](https://img.shields.io/badge/Cron-Worker-purple)
 
 **[下载最新版](https://github.com/YiMing918/ym-dash/releases/latest) · [视频教程](https://youtu.be/aFhVeUQ3Yvw)**
 
@@ -54,6 +54,7 @@
 | 关键词校验 | 防「200 但内容是错的」假活：可给每站填期望关键词，正文不含即判异常；留空则自动学页面标题来校验，填 `-` 关闭 |
 | 事件记录 | 掉线 / 恢复自动记账（最近 100 条），含时间和原因摘要 |
 | 掉线告警条 | 有站异常时页面顶部置红条：站名 + 已掉线时长 |
+| 掉线自动报警 | GitHub Actions 每小时巡检公开接口：某站连续两轮异常自动开 issue 留痕（只写站名、不写网址），名单变化才留言、全部恢复自动留言关单；不依赖填 Webhook（Webhook 通知保留、并存） |
 | 站长管理 | 登录后页面上添加 / 编辑 / 删除站点、单站重测、全部重测、改站点标题 |
 | 搜索与筛选 | 按站名 / 网址 / 备注搜，按全部 / 正常 / 异常筛 |
 | 安全 | 站长初始化后关闭敞口（可选环境变量 `SETUP_TOKEN` 给初始化再加一道口令）；密码 PBKDF2 加盐哈希；登录按来源 IP 限流（连错 5 次锁该 IP 15 分钟，**尽力而为**：计数只存单个运行实例的内存、实例重启就清零，是为省 KV 写额度的取舍，对单人站点挡爆破足够，不是全局铁闸）；探活带 SSRF 防护（拒绝内网 / 回环地址，重定向逐跳复检） |
@@ -420,8 +421,8 @@
 1. **是什么**：你自己的监测站的根地址——就是你平时打开看状态页的那个地址。它不是钥匙、不保密，所以不放 Secret、放仓库变量（Variable）。
 2. **去哪配**：GitHub 仓库页 → 顶部「Settings（设置）」→ 左侧「Secrets and variables（机密和变量）」→「Actions」→ 切到「Variables（变量）」页签 →「New repository variable（新建仓库变量）」，名字填 `SITE_URL`。
 3. **填什么**：你自己站的根地址，如 `https://dash.example.com`（填你实际绑定的域名；末尾带不带 `/` 都行）。
-4. **干什么用**：每次流水线部署完，会顺手打开 `<SITE_URL>/api/public` 验一次活——接口正常返回才算「站点活着」这一项自检通过，不过会变红示警。
-5. **不填会怎样**：部署照常完成，只是跳过这一项自动验活（日志里会写明跳过了）；KV 绑定和定时两项自检照常跑。你自己打开站点看一眼确认能打开即可。想补上随时按第 2 点加，不用改任何代码。
+4. **干什么用**：①每次流水线部署完，会顺手打开 `<SITE_URL>/api/public` 验一次活——接口正常返回才算「站点活着」这一项自检通过，不过会变红示警；②每小时看门狗（watchdog 工作流）靠它巡检探活是否停摆、并做掉线报警（某站连续两轮异常自动开 issue、恢复自动关单，只写站名不写网址）。
+5. **不填会怎样**：部署照常完成，只是跳过自动验活与每小时看门狗/掉线报警（日志里会写明跳过了）；KV 绑定和定时两项自检照常跑，探活本身不受影响。想补上随时按第 2 点加，不用改任何代码。
 
 **步骤**
 
@@ -615,6 +616,7 @@
 | 全量探活（挨个访问被测站并记录） | Cloudflare Cron 触发器叫醒探活 Worker | 每 30 分钟 | 总览页各站的「最近检测时间」；或 CF 后台 Worker 的「指标」 | 总览页登录后点「全部重测」立即测一轮 | 按「探活」一节的顺序查 Cron、KV 绑定、代码版本 |
 | 主站自动部署（仅方式二） | 你 push 代码到仓库后，Pages 的 Git 连接自动拉取部署 | 每次推送 | CF 后台 → Pages 项目 →「部署」列表 | 往仓库推任意改动；或部署列表里对某条点「重试部署」 | 看那条部署的日志；多半是构建设置（输出目录 `/`、命令留空）被改过 |
 | 探活 Worker 自动部署（仅方式五） | push 了 `worker/` 目录的改动，GitHub Actions 的 deploy-worker 流水线执行 | 每次相关推送 | GitHub 仓库 → Actions → deploy-worker 最近一次运行 | Actions 里选 deploy-worker →「Run workflow」 | 红在哪一步点进哪一步看日志：部署失败它会自动重试 3 次；自检不过会写明是绑定、定时还是接口的问题 |
+| 看门狗 + 掉线报警 | GitHub Actions 的 watchdog 工作流拉 `<SITE_URL>/api/public` | 每小时 | 仓库 Issues（「掉线报警：有站点异常」/「看门狗：总览探活异常」两类单）与 Actions 页 | Actions 里选 watchdog →「Run workflow」（可勾干跑或选合成数据模拟，不写单） | 报警单里写明异常站名与原因；工作流本身红了看日志，多半是 `SITE_URL` 没配/填错或接口拉不到 |
 | 冒烟检查（代码自检） | 每次 push，GitHub Actions 的 CI 工作流执行 | 每次推送 | GitHub 仓库 → Actions 列表 | 随推送自动跑，无需手动 | 它只检查不部署，红了说明代码有问题，先修代码再推 |
 
 没有配自动部署（方式一/三/四/六）的部分不会自己更新：代码有新版时，按你当初选的那个方式再走一遍部署步骤即可，KV 里的数据不会丢。
@@ -833,6 +835,13 @@ LICENSE MIT 许可证
 | 在岗说明 | 直接打开探活 Worker 地址时它回的一句话，用来确认 Worker 本人活着、在岗 |
 
 ## 更新日志
+
+### v1.3.0（2026-12-12）· 掉线自动报警（issue 留痕，不依赖 Webhook）
+
+- **补齐报警最后一环**：此前掉线只有页面红条、事件记录与可选 Webhook（要站长填接收地址才生效），人不在页面前就没人知道。现在 GitHub Actions 的 watchdog 工作流每小时拉总览公开接口判定：某站**连续两轮异常**（防单轮抖动误报；新加站首测即异常照常报）就自动开一条「掉线报警：有站点异常」issue，名单有变化（新增掉线/某站恢复）才留言更新，**全部恢复自动留言并关单**；名单未变不重复留言，不轰炸。探活数据陈旧（超 2 小时没新一轮）时不拿旧数据开/关单，停摆另有看门狗单。
+- **隐私口径**：报警单在公开仓，只写站点名称与脱敏后的异常原因，绝不写网址/域名/IP（公开接口返回的地址字段一律不用，站名与原因里混入的地址也会被抹掉）。
+- **看门狗提频 + 恢复关单**：原每 6 小时停摆巡检提为每小时（与掉线报警同一工作流），停摆恢复后自动留言关闭旧单，不再留僵尸单。Webhook 功能保留不动，与 issue 报警并存；以后填了接收地址两边都会通知。
+- 新增 `scripts/down-alert.mjs`（判定逻辑可单测）与 `tests/down-alert.mjs` 并接入 CI；手动触发 watchdog 可勾干跑或选合成数据（down/recovery/ok）验判定，不碰真站、不写假单。前提仍是仓库变量 `SITE_URL` 已配（没配则跳过并在日志写明）。
 
 ### v1.2.0（2026-12-12）· 关键词校验 + 90 天可用率（借 UptimeFlare 思路）
 

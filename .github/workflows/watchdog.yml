@@ -1,13 +1,27 @@
 name: watchdog
 
-# 探活看门狗（每 6 小时）：独立于 Cloudflare 之外检查总览站本身——
-# 首页能打开、/api/public 正常、最近检测时间不陈旧（>2 小时没新一轮
-# 说明 Cron Worker 探活可能停摆）。异常开 issue 留痕（同标题不重复开）。
+# 探活看门狗 + 掉线报警（每小时，v1.3.0 起由每 6 小时提频）：
+# 独立于 Cloudflare 之外拉总览站 /api/public，做两件事——
+# 1) 停摆检查：接口能拉、站点列表非空、最近检测不陈旧（>2 小时没新一轮
+#    说明 Cron Worker 探活可能停摆），异常开 issue、恢复自动关。
+# 2) 掉线报警（scripts/down-alert.mjs）：某站连续两轮异常就开/更新一条
+#    「掉线报警」issue（只写站名、不写网址，名单未变不留言防轰炸），
+#    全部恢复自动留言并关闭。不依赖站长填 Webhook；Webhook 并存不冲突。
 # 站点地址读仓库变量 SITE_URL（与 deploy-worker 自检同变量），没配就跳过。
 on:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '7 * * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '干跑：只判定打印，不写 issue'
+        type: boolean
+        default: false
+      simulate:
+        description: '合成数据干跑报警判定（强制不写 issue）'
+        type: choice
+        options: [none, down, recovery, ok]
+        default: none
 
 permissions:
   contents: read
@@ -21,22 +35,27 @@ jobs:
   watch:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
       - name: 检查总览站与探活新鲜度
         id: probe
         env:
           SITE_URL: ${{ vars.SITE_URL }}
         run: |
           if [ -z "$SITE_URL" ]; then
-            echo "未配置仓库变量 SITE_URL，跳过看门狗检查（配上后每 6 小时自动巡检）。"
-            echo "code=0" >> "$GITHUB_OUTPUT"; exit 0
+            echo "未配置仓库变量 SITE_URL，跳过看门狗检查（配上后每小时自动巡检）。"
+            echo "code=0" >> "$GITHUB_OUTPUT"; echo "fetch=skip" >> "$GITHUB_OUTPUT"; exit 0
           fi
           set +e
           curl -sf --max-time 30 "${SITE_URL%/}/api/public" -o /tmp/pub.json
           CURL=$?
           if [ "$CURL" != "0" ]; then
             echo "总览站 /api/public 拉取失败（curl 退出码 $CURL）" > /tmp/watch.md
-            echo "code=2" >> "$GITHUB_OUTPUT"; cat /tmp/watch.md; exit 0
+            echo "code=2" >> "$GITHUB_OUTPUT"; echo "fetch=fail" >> "$GITHUB_OUTPUT"; cat /tmp/watch.md; exit 0
           fi
+          echo "fetch=ok" >> "$GITHUB_OUTPUT"
           node -e "
           const d = require('/tmp/pub.json').data;
           const ageMin = d.checkedAt ? Math.round((Date.now() - d.checkedAt) / 60000) : null;
@@ -51,13 +70,41 @@ jobs:
           CODE=$?
           cat /tmp/watch.md
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
-      - name: 异常开 issue 留痕
-        if: steps.probe.outputs.code == '2'
+      - name: 停摆异常开 issue 留痕
+        if: steps.probe.outputs.code == '2' && inputs.dry_run != true && (inputs.simulate == 'none' || inputs.simulate == '')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TITLE="看门狗：总览探活异常"
-          EXIST=$(gh issue list --state open --search "$TITLE in:title" --json number --jq 'length')
+          EXIST=$(gh issue list --state open --limit 100 --json number,title --jq "[.[] | select(.title == \"$TITLE\")] | length")
           if [ "$EXIST" != "0" ]; then echo "已有同名 open issue，不重复开。"; exit 0; fi
-          { echo "每 6 小时看门狗巡检发现异常，请查 Cloudflare 上探活 Worker 的 Cron 与 KV 绑定（维修手册见 MAINTENANCE.md）。"; echo; cat /tmp/watch.md; } > /tmp/issue.md
+          { echo "每小时看门狗巡检发现异常，请查 Cloudflare 上探活 Worker 的 Cron 与 KV 绑定（维修手册见 MAINTENANCE.md）。"; echo; cat /tmp/watch.md; } > /tmp/issue.md
           gh issue create --title "$TITLE" --body-file /tmp/issue.md
+      - name: 停摆恢复自动关 issue
+        if: steps.probe.outputs.code == '0' && steps.probe.outputs.fetch == 'ok' && inputs.dry_run != true && (inputs.simulate == 'none' || inputs.simulate == '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="看门狗：总览探活异常"
+          NUMS=$(gh issue list --state open --limit 100 --json number,title --jq ".[] | select(.title == \"$TITLE\") | .number")
+          for N in $NUMS; do
+            gh issue close "$N" --comment "✅ 看门狗巡检已恢复正常（接口可拉、探活新鲜），自动关闭本单。"
+            echo "已关闭停摆报警单 #$N"
+          done
+          [ -z "$NUMS" ] && echo "无 open 停摆报警单，无需关闭。"
+          true
+      - name: 掉线报警（开/更新/关闭 issue，只写站名）
+        if: steps.probe.outputs.fetch != 'fail'
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          GH_TOKEN: ${{ github.token }}
+          SIMULATE: ${{ inputs.simulate }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ -n "$SIMULATE" ] && [ "$SIMULATE" != "none" ]; then
+            node scripts/down-alert.mjs --simulate "$SIMULATE"
+          elif [ "$DRY_RUN" = "true" ]; then
+            node scripts/down-alert.mjs --dry-run
+          else
+            node scripts/down-alert.mjs
+          fi
