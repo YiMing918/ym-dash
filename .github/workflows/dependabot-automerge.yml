@@ -85,7 +85,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for i in 1 2 3; do
-            if gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --squash --delete-branch; then
+            if out=$(gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --squash --delete-branch 2>&1); then
+              echo "$out"
               echo "PR #$PR_NUMBER 已自动合并"
               num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "dependabot 自动合并失败 PR #$PR_NUMBER in:title" --json number --jq '.[0].number // empty')
               if [ -n "$num" ]; then gh issue close "$num" --repo "$GITHUB_REPOSITORY" --comment "PR #$PR_NUMBER 已自动合并成功，自动关闭。"; fi
@@ -100,7 +101,8 @@ jobs:
             gh pr update-branch "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" || true
             sleep 20
           done
-          echo "::error::重试 3 次仍合不上，留 PR 并开 issue 留痕"
+          echo "::error::重试 3 次仍合不上（最后错误：$out），请 dependabot rebase 后由巡检重试，留 PR 并开 issue 留痕"
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "@dependabot rebase" || true
           exit 1
       - name: 失败留痕（开 issue，不硬合）
         if: failure()
