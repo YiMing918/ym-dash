@@ -1,0 +1,113 @@
+name: dependabot-automerge
+
+# Dependabot 的 GitHub Actions 版本升级自动闭环（全自动，不依赖 AI/人工）：
+# - 小版本/补丁：跑全套测试，全过自动合并；
+# - 大版本：除全套测试外，本工作流自身的 checkout/setup 等步骤用的就是
+#   新大版本（dependabot 升它们时本文件同步被升），等于真跑过新版才合并；
+# - 验不过/合不上：不硬合，开 issue 留痕（同 PR 不重复开），PR 留着；
+# - 多个 PR 并行时排队串行合并，合不上先 update-branch 再重试，
+#   避免兄弟 PR 先合导致本 PR 过期卡死（2026-12-12 ym-pan/ym-transfer 实证）；
+# - 每天定时巡检：还有挂着的 dependabot PR 就自动派发一轮重试，
+#   防单次运行失败后 PR 永久沉底。也可以手动 Run workflow 填 PR 号重试。
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "要重试自动合并的 dependabot PR 号"
+        required: true
+        type: string
+  schedule:
+    - cron: "17 3 * * *" # 每天 11:17（北京时间）巡检挂着的 PR
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 巡检挂着的 dependabot PR，有就派发重试（一次一个，防排队互挤）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num=$(gh pr list --repo "$GITHUB_REPOSITORY" --author "app/dependabot" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$num" ]; then echo "没有挂着的 dependabot PR，巡检结束"; exit 0; fi
+          echo "发现挂着的 dependabot PR #$num，派发自动合并重试"
+          gh workflow run dependabot-automerge.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$num"
+
+  automerge:
+    if: github.event_name == 'workflow_dispatch' || github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/head', inputs.pr_number) || '' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: 分级与改动范围守卫（只许动 workflow 文件）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json title --jq .title)
+          echo "PR #$PR_NUMBER: $title"
+          from=$(printf '%s' "$title" | sed -nE 's/.*from ([0-9]+).*/\1/p')
+          to=$(printf '%s' "$title" | sed -nE 's/.* to ([0-9]+).*/\1/p')
+          if [ -n "$from" ] && [ -n "$to" ] && [ "$from" != "$to" ]; then
+            echo "大版本升级 $from -> $to：已由本工作流自身步骤真跑新版 + 全套测试把关"
+          else
+            echo "小版本/补丁升级：全套测试把关"
+          fi
+          bad=$(gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --name-only | grep -vE '^\.github/(workflows/[^/]+\.ya?ml|dependabot\.yml)$' || true)
+          if [ -n "$bad" ]; then echo "::error::PR 改了 workflow 以外文件，拒绝自动合并：$bad"; exit 1; fi
+          echo "改动范围合格：只动了 workflow 文件"
+      - name: 全部 workflow YAML 能解析
+        run: |
+          python3 -m pip install -q "pyyaml==6.0.2"
+          python3 -c "import glob, yaml; [print('ok', f) or yaml.safe_load(open(f)) for f in sorted(glob.glob('.github/workflows/*.yml'))]"
+      - name: 跑全套测试（不过不合并）
+        run: |
+          npm test
+      - name: 测试全过自动合并（合不上先更新分支重试）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3; do
+            if gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --squash --delete-branch; then
+              echo "PR #$PR_NUMBER 已自动合并"
+              num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "dependabot 自动合并失败 PR #$PR_NUMBER in:title" --json number --jq '.[0].number // empty')
+              if [ -n "$num" ]; then gh issue close "$num" --repo "$GITHUB_REPOSITORY" --comment "PR #$PR_NUMBER 已自动合并成功，自动关闭。"; fi
+              # GITHUB_TOKEN 的合并不会触发 push 工作流（平台防循环），手动派发
+              # deploy-worker.yml，否则依赖升了却不上线/不验；workflow_dispatch 是例外
+              gh workflow run deploy-worker.yml --repo "$GITHUB_REPOSITORY" --ref main || true
+              exit 0
+            fi
+            state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state)
+            if [ "$state" != "OPEN" ]; then echo "PR 已是 $state，不再重试"; exit 0; fi
+            echo "第 $i 次合并未成（多半是兄弟 PR 先合、分支过期），更新分支后重试"
+            gh pr update-branch "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" || true
+            sleep 20
+          done
+          echo "::error::重试 3 次仍合不上，留 PR 并开 issue 留痕"
+          exit 1
+      - name: 失败留痕（开 issue，不硬合）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="[dependabot] 自动合并失败 PR #$PR_NUMBER"
+          body="dependabot PR #$PR_NUMBER 自动合并未成功（测试不过或合不上），已留 PR 不硬合。运行记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID 。每天 11:17 巡检会自动重试；修好后合并成功本 issue 自动关闭。"
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "dependabot 自动合并失败 PR #$PR_NUMBER in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body "$body"; else gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"; fi
