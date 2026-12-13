@@ -1,0 +1,11 @@
+# GitHub Actions 依赖每周自动查新版提 PR；PR 由 dependabot-automerge
+# 工作流跑全套测试把关：小版本/补丁全过自动合并，大版本真跑过新版
+# + 全套测试全过才合并，验不过开 issue 留痕不硬合，每天巡检自动重试。
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
