@@ -1,0 +1,9 @@
+name: 部署包自动刷新
+# 临时恢复：此 workflow 已改名为 release-pack.yml，恢复后立即删除，以清除 Actions 里的重复登记。
+on:
+  workflow_dispatch:
+jobs:
+  noop:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo deprecated
