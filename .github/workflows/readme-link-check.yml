@@ -25,7 +25,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: 验 README 全部外链
         run: |
-          python3 - <<'PY'
+          set -o pipefail
+          python3 - <<'PY' 2>&1 | tee /tmp/link-check.log
           import re, sys, time, urllib.error, urllib.parse, urllib.request
           text = open("README.md", encoding="utf-8").read()
           urls = []
@@ -74,10 +75,12 @@ jobs:
           existing=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
             --jq "[.[] | select(.pull_request == null and .title == env.TITLE)] | length")
           if [ "$existing" = "0" ]; then
-            gh issue create --title "$TITLE" \
-              --body "自动链接检查发现 README 死链，详情见运行记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID （修好后本 issue 会自动关闭）"
+            { echo "自动链接检查发现 README 死链（修好后本 issue 会自动关闭）："; echo; grep -E '^(FAIL|共 )' /tmp/link-check.log || tail -n 50 /tmp/link-check.log; echo; echo "运行记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; } > /tmp/issue.md
+            gh issue create --title "$TITLE" --body-file /tmp/issue.md
           else
-            echo "已有同名 open issue，不重复开"
+            { echo "本轮仍有死链："; echo; grep -E '^(FAIL|共 )' /tmp/link-check.log || tail -n 50 /tmp/link-check.log; echo; echo "运行记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; } > /tmp/issue.md
+            num=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" --jq "[.[] | select(.pull_request == null and .title == env.TITLE)][0].number")
+            gh issue comment "$num" --body-file /tmp/issue.md
           fi
       - name: 恢复自动关 issue
         if: success()
