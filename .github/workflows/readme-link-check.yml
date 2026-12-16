@@ -33,7 +33,7 @@ jobs:
           for u in re.findall(r'https?://[^\s\)\]\"\'<>`]+', text):
               u = u.rstrip("，。；：、）】》.,;")
               if any(s in u for s in ["xxx", "你的", "项目名", "example.com", "example.org",
-                                      "localhost", "127.0.0.1", "${", "<", ">", "*"]):
+                                      "localhost", "127.0.0.1", "${", "<", ">", "*", "\u2026", "..."]):
                   continue
               if u not in urls:
                   urls.append(u)
