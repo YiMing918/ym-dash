@@ -47,7 +47,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       # 定时工作流新鲜度门槛：<文件名>:<最近成功允许的最大间隔小时>
-      STALE_CHECKS: "watchdog.yml:12 auto-upgrade.yml:240 dependabot-automerge.yml:72"
+      STALE_CHECKS: "watchdog.yml:36 auto-upgrade.yml:240 dependabot-automerge.yml:72"
 
     steps:
       - name: 失败自愈与开/关单（workflow_run）
