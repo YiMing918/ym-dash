@@ -93,3 +93,16 @@ jobs:
           EXIST=$(gh issue list --state open --search "$TITLE in:title" --json number --jq 'length')
           if [ "$EXIST" != "0" ]; then echo "已有同名 open issue，不重复开。"; exit 0; fi
           gh issue create --title "$TITLE" --body "每周自动试升级本次失败，仓库与线上保持原样（不过不提交）。日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: 成功后自动关失败单（恢复闭环）
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE="自动试升级失败"
+          NUMS=$(gh issue list --state open --limit 100 --json number,title --jq ".[] | select(.title == \"$TITLE\") | .number")
+          for N in $NUMS; do
+            gh issue close "$N" --comment "✅ 每周自动试升级已恢复成功，自动关闭本单。"
+            echo "已关闭试升级失败单 #$N"
+          done
+          [ -z "$NUMS" ] && echo "无 open 试升级失败单，无需关闭。"
+          true
