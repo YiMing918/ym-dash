@@ -34,6 +34,7 @@ jobs:
   sweep:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: 巡检挂着的 dependabot PR，有就派发重试（一次一个，防排队互挤）
         env:
@@ -51,10 +52,10 @@ jobs:
     env:
       PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/head', inputs.pr_number) || '' }}
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: 分级与改动范围守卫（只许动 workflow 文件）
