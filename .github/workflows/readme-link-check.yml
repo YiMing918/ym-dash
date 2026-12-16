@@ -1,0 +1,91 @@
+name: readme-link-check
+# README 是公开入口＋「直接用」链接 hub：每周自动验 README 全部外链，
+# 死链自动开 issue 留痕（去重），恢复自动关。401/403/405/429 视为站点
+# 防爬只警告不判死；占位符地址（xxx/你的/项目名/example）自动跳过。
+# 借鉴 lychee（lycheeverse/lychee-action）的定时验链+issue 闭环做法，
+# 用零依赖 Python 实现，不引入第三方 Action 供应链。
+on:
+  push:
+    branches: [main]
+    paths: ["README.md", ".github/workflows/readme-link-check.yml"]
+  schedule:
+    - cron: "23 18 * * 0"   # 每周自动验链（北京时间周一凌晨，错开各仓分钟防排队）
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: readme-link-check
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 验 README 全部外链
+        run: |
+          python3 - <<'PY'
+          import re, sys, time, urllib.error, urllib.parse, urllib.request
+          text = open("README.md", encoding="utf-8").read()
+          urls = []
+          for u in re.findall(r'https?://[^\s\)\]\"\'<>`]+', text):
+              u = u.rstrip("，。；：、）】》.,;")
+              if any(s in u for s in ["xxx", "你的", "项目名", "example.com", "example.org",
+                                      "localhost", "127.0.0.1", "${", "<", ">", "*"]):
+                  continue
+              if u not in urls:
+                  urls.append(u)
+          print(f"共 {len(urls)} 条链接待验")
+          errors = []
+          for u in urls:
+              url = urllib.parse.quote(u, safe=":/?#[]@!$&'()*+,;=%")
+              last = None
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (readme-link-check)"})
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          resp.read(1024)
+                          print(f"OK {resp.status} {u}")
+                          last = None
+                          break
+                  except urllib.error.HTTPError as e:
+                      if e.code in (401, 403, 405, 429):
+                          print(f"WARN {e.code}（疑防爬，不判死）{u}")
+                          last = None
+                          break
+                      last = f"HTTP {e.code}"
+                  except Exception as e:
+                      last = str(e)
+                  time.sleep(5)
+              if last:
+                  errors.append(f"{u}: {last}")
+          if errors:
+              print("\n".join("FAIL " + e for e in errors))
+              sys.exit(1)
+          print("README 链接全活")
+          PY
+      - name: 失败留痕（开 issue，去重）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "[readme-link-check] README 有死链"
+        run: |
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq "[.[] | select(.pull_request == null and .title == env.TITLE)] | length")
+          if [ "$existing" = "0" ]; then
+            gh issue create --title "$TITLE" \
+              --body "自动链接检查发现 README 死链，详情见运行记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID （修好后本 issue 会自动关闭）"
+          else
+            echo "已有同名 open issue，不重复开"
+          fi
+      - name: 恢复自动关 issue
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "[readme-link-check] README 有死链"
+        run: |
+          for n in $(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .title == env.TITLE) | .number"); do
+            gh issue close "$n" --comment "README 链接检查已恢复全过，自动关闭。运行记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          done
