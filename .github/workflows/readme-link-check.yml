@@ -40,7 +40,12 @@ jobs:
           print(f"共 {len(urls)} 条链接待验")
           errors = []
           for u in urls:
-              url = urllib.parse.quote(u, safe=":/?#[]@!$&'()*+,;=%")
+              p = urllib.parse.urlsplit(u)
+            host = p.hostname.encode("idna").decode() if p.hostname else ""
+            netloc = host + (f":{p.port}" if p.port else "")
+            url = urllib.parse.urlunsplit((p.scheme, netloc,
+                urllib.parse.quote(p.path, safe="/%:@!$&'()*+,;="),
+                urllib.parse.quote(p.query, safe="=&%:@!$'()*+,;/?"), ""))
               last = None
               for attempt in range(3):
                   try:
